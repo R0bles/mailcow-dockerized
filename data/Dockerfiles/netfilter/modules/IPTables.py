@@ -7,63 +7,94 @@ class IPTables:
     self.chain_name = chain_name
     self.logger = logger
 
+  def _ensure_docker_user_chain(self, table_class):
+    """Ensure DOCKER-USER chain exists in the filter table."""
+    docker_user_chain = iptc.Chain(table_class(iptc.Table.FILTER if table_class == iptc.Table else iptc.Table6.FILTER), 'DOCKER-USER')
+    if docker_user_chain not in table_class(iptc.Table.FILTER if table_class == iptc.Table else iptc.Table6.FILTER).chains:
+      table_class(iptc.Table.FILTER if table_class == iptc.Table else iptc.Table6.FILTER).create_chain('DOCKER-USER')
+
+  def _cleanup_duplicate_jump_rules(self, filter_table, docker_user_chain):
+    """
+    Remove duplicate jump rules to MAILCOW in DOCKER-USER chain.
+    Keeps only the first rule found.
+    """
+    mailcow_rules = []
+    for rule in docker_user_chain.rules:
+      if rule.target.name == self.chain_name:
+        mailcow_rules.append(rule)
+
+    # Remove duplicates (keep first)
+    if len(mailcow_rules) > 1:
+      for dup_rule in mailcow_rules[1:]:
+        docker_user_chain.delete_rule(dup_rule)
+        self.logger.logInfo(f'Removed duplicate MAILCOW jump rule from DOCKER-USER')
+
   def initChainIPv4(self):
-    if not iptc.Chain(iptc.Table(iptc.Table.FILTER), self.chain_name) in iptc.Table(iptc.Table.FILTER).chains:
-      iptc.Table(iptc.Table.FILTER).create_chain(self.chain_name)
-    for c in ['FORWARD', 'INPUT']:
-      chain = iptc.Chain(iptc.Table(iptc.Table.FILTER), c)
-      rule = iptc.Rule()
-      rule.src = '0.0.0.0/0'
-      rule.dst = '0.0.0.0/0'
-      target = iptc.Target(rule, self.chain_name)
-      rule.target = target
-      if rule not in chain.rules:
-        chain.insert_rule(rule)
-
-  def initChainIPv6(self):
-    if not iptc.Chain(iptc.Table6(iptc.Table6.FILTER), self.chain_name) in iptc.Table6(iptc.Table6.FILTER).chains:
-      iptc.Table6(iptc.Table6.FILTER).create_chain(self.chain_name)
-    for c in ['FORWARD', 'INPUT']:
-      chain = iptc.Chain(iptc.Table6(iptc.Table6.FILTER), c)
-      rule = iptc.Rule6()
-      rule.src = '::/0'
-      rule.dst = '::/0'
-      target = iptc.Target(rule, self.chain_name)
-      rule.target = target
-      if rule not in chain.rules:
-        chain.insert_rule(rule)
-
-  def checkIPv4ChainOrder(self):
     filter_table = iptc.Table(iptc.Table.FILTER)
     filter_table.refresh()
-    return self.checkChainOrder(filter_table)
+    # Ensure DOCKER-USER chain exists
+    self._ensure_docker_user_chain(iptc.Table)
+    # Create MAILCOW chain if not exists
+    if not iptc.Chain(filter_table, self.chain_name) in filter_table.chains:
+      filter_table.create_chain(self.chain_name)
+    # Clean up duplicates before checking
+    docker_user_chain = iptc.Chain(filter_table, 'DOCKER-USER')
+    self._cleanup_duplicate_jump_rules(filter_table, docker_user_chain)
+    # Add jump rule to MAILCOW from DOCKER-USER only if not already present
+    rule = iptc.Rule()
+    rule.src = '0.0.0.0/0'
+    rule.dst = '0.0.0.0/0'
+    target = iptc.Target(rule, self.chain_name)
+    rule.target = target
+    if rule not in docker_user_chain.rules:
+      docker_user_chain.insert_rule(rule)
 
-  def checkIPv6ChainOrder(self):
+  def initChainIPv6(self):
     filter_table = iptc.Table6(iptc.Table6.FILTER)
     filter_table.refresh()
-    return self.checkChainOrder(filter_table)
+    # Ensure DOCKER-USER chain exists
+    self._ensure_docker_user_chain(iptc.Table6)
+    # Create MAILCOW chain if not exists
+    if not iptc.Chain(filter_table, self.chain_name) in filter_table.chains:
+      filter_table.create_chain(self.chain_name)
+    # Clean up duplicates before checking
+    docker_user_chain = iptc.Chain(filter_table, 'DOCKER-USER')
+    self._cleanup_duplicate_jump_rules(filter_table, docker_user_chain)
+    # Add jump rule to MAILCOW from DOCKER-USER only if not already present
+    rule = iptc.Rule6()
+    rule.src = '::/0'
+    rule.dst = '::/0'
+    target = iptc.Target(rule, self.chain_name)
+    rule.target = target
+    if rule not in docker_user_chain.rules:
+      docker_user_chain.insert_rule(rule)
 
-  def checkChainOrder(self, filter_table):
-    err = False
-    exit_code = None
+  def checkIPv4ChainExistence(self):
+    filter_table = iptc.Table(iptc.Table.FILTER)
+    filter_table.refresh()
+    return self.checkChainExistence(filter_table)
 
-    forward_chain = iptc.Chain(filter_table, 'FORWARD')
-    input_chain = iptc.Chain(filter_table, 'INPUT')
-    for chain in [forward_chain, input_chain]:
-      target_found = False
-      for position, item in enumerate(chain.rules):
-        if item.target.name == self.chain_name:
-          target_found = True
-          if position > 2:
-            self.logger.logCrit('Error in %s chain: %s target not found, restarting container' % (chain.name, self.chain_name))
-            err = True
-            exit_code = 2
-      if not target_found:
-        self.logger.logCrit('Error in %s chain: %s target not found, restarting container' % (chain.name, self.chain_name))
-        err = True
-        exit_code = 2
+  def checkIPv6ChainExistence(self):
+    filter_table = iptc.Table6(iptc.Table6.FILTER)
+    filter_table.refresh()
+    return self.checkChainExistence(filter_table)
 
-    return err, exit_code
+  def checkChainExistence(self, filter_table):
+    """
+    Check if the jump rule to MAILCOW chain exists in DOCKER-USER.
+    Returns (False, None) if the rule exists, or (True, None) if missing
+    (no container restart, just re-add the rule).
+    """
+    docker_user_chain = iptc.Chain(filter_table, 'DOCKER-USER')
+    target_found = False
+    for item in docker_user_chain.rules:
+      if item.target.name == self.chain_name:
+        target_found = True
+        break
+    if not target_found:
+      self.logger.logWarn('MAILCOW jump rule not found in DOCKER-USER, will be re-added')
+      return True, None
+    return False, None
 
   def clearIPv4Table(self):
     self.clearTable(iptc.Table(iptc.Table.FILTER))
@@ -73,18 +104,14 @@ class IPTables:
 
   def clearTable(self, filter_table):
     filter_table.autocommit = False
-    forward_chain = iptc.Chain(filter_table, "FORWARD")
-    input_chain = iptc.Chain(filter_table, "INPUT")
+    docker_user_chain = iptc.Chain(filter_table, "DOCKER-USER")
     mailcow_chain = iptc.Chain(filter_table, self.chain_name)
     if mailcow_chain in filter_table.chains:
       for rule in mailcow_chain.rules:
         mailcow_chain.delete_rule(rule)
-      for rule in forward_chain.rules:
+      for rule in docker_user_chain.rules:
         if rule.target.name == self.chain_name:
-          forward_chain.delete_rule(rule)
-      for rule in input_chain.rules:
-        if rule.target.name == self.chain_name:
-          input_chain.delete_rule(rule)
+          docker_user_chain.delete_rule(rule)
       filter_table.delete_chain(self.chain_name)
     filter_table.commit()
     filter_table.refresh()

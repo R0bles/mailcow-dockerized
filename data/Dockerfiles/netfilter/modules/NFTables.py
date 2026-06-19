@@ -10,8 +10,8 @@ class NFTables:
     self.nft = nftables.Nftables()
     self.nft.set_json_output(True)
     self.nft.set_handle_output(True)
-    self.nft_chain_names = {'ip': {'filter': {'input': '', 'forward': ''}, 'nat': {'postrouting': ''} },
-                            'ip6': {'filter': {'input': '', 'forward': ''}, 'nat': {'postrouting': ''} } }
+    self.nft_chain_names = {'ip': {'filter': {'docker_user': ''}, 'nat': {'postrouting': ''} },
+                            'ip6': {'filter': {'docker_user': ''}, 'nat': {'postrouting': ''} } }
 
     self.search_current_chains()
 
@@ -21,32 +21,109 @@ class NFTables:
   def initChainIPv6(self):
     self.insert_mailcow_chains("ip6")
 
-  def checkIPv4ChainOrder(self):
-    return self.checkChainOrder("ip")
+  def checkIPv4ChainExistence(self):
+    return self.checkChainExistence("ip")
 
-  def checkIPv6ChainOrder(self):
-    return self.checkChainOrder("ip6")
+  def checkIPv6ChainExistence(self):
+    return self.checkChainExistence("ip6")
 
-  def checkChainOrder(self, filter_table):
-    err = False
-    exit_code = None
+  def _check_jump_rule_exists(self, _family, docker_user_chain):
+    """
+    Check if any jump rule to MAILCOW exists in DOCKER-USER chain.
+    Looks for any rule with jump target pointing to self.chain_name,
+    regardless of comment (Docker may strip comments).
+    Returns True if found, False otherwise.
+    """
+    _chain_opts = {'family': _family, 'table': 'filter', 'name': docker_user_chain}
+    _list = {'list': {'chain': _chain_opts}}
+    command = self.get_base_dict()
+    command['nftables'].append(_list)
+    kernel_ruleset = self.nft_exec_dict(command)
 
-    for chain in ['input', 'forward']:
-      chain_position = self.check_mailcow_chains(filter_table, chain)
-      if chain_position is None: continue
+    if not kernel_ruleset:
+      return False
 
-      if chain_position is False:
-        self.logger.logCrit(f'MAILCOW target not found in {filter_table} {chain} table, restarting container to fix it...')
-        err = True
-        exit_code = 2
+    for _object in kernel_ruleset["nftables"]:
+      if not _object.get("rule"):
+        continue
+      rule = _object["rule"]
+      # Check each expr in the rule for a jump to MAILCOW
+      for expr in rule.get("expr", []):
+        if "jump" in expr and expr["jump"].get("target") == self.chain_name:
+          return True
+    return False
 
-      if chain_position > 0:
-        chain_position += 1
-        self.logger.logCrit(f'MAILCOW target is in position {chain_position} in the {filter_table} {chain} table, restarting container to fix it...')
-        err = True
-        exit_code = 2
+  def _cleanup_duplicate_mailcow_rules(self, _family, docker_user_chain):
+    """
+    Remove duplicate jump rules to MAILCOW in DOCKER-USER chain.
+    Keeps only the first rule with comment 'mailcow' if it exists,
+    or keeps only the first jump rule to MAILCOW.
+    Does nothing if there is 0 or 1 rule.
+    """
+    _chain_opts = {'family': _family, 'table': 'filter', 'name': docker_user_chain}
+    _list = {'list': {'chain': _chain_opts}}
+    command = self.get_base_dict()
+    command['nftables'].append(_list)
+    kernel_ruleset = self.nft_exec_dict(command)
 
-    return err, exit_code
+    if not kernel_ruleset:
+      return
+
+    mailcow_rule_handles = []
+    preferred_handle = None
+
+    for _object in kernel_ruleset["nftables"]:
+      if not _object.get("rule"):
+        continue
+      rule = _object["rule"]
+      for expr in rule.get("expr", []):
+        if "jump" in expr and expr["jump"].get("target") == self.chain_name:
+          mailcow_rule_handles.append(rule.get("handle"))
+          # Prefer the rule with our comment
+          if rule.get("comment") == "mailcow" and preferred_handle is None:
+            preferred_handle = rule.get("handle")
+          break
+
+    # Only cleanup if there are duplicates (more than 1 rule)
+    if len(mailcow_rule_handles) <= 1:
+      return
+
+    # If no preferred handle found, keep the first rule
+    if preferred_handle is None:
+      preferred_handle = mailcow_rule_handles[0]
+
+    # Remove duplicates (keep preferred)
+    for handle in mailcow_rule_handles:
+      if handle != preferred_handle and handle is not None:
+        delete_cmd = self.get_base_dict()
+        rule_opts = {'family': _family, 'table': 'filter', 'chain': docker_user_chain, 'handle': handle}
+        delete_cmd["nftables"].append({'delete': {'rule': rule_opts}})
+        self.nft_exec_dict(delete_cmd)
+        self.logger.logInfo(f'Removed duplicate MAILCOW jump rule (handle {handle}) from DOCKER-USER ({_family})')
+
+  def checkChainExistence(self, _family):
+    """
+    Check if the jump rule to MAILCOW chain exists in DOCKER-USER.
+    Returns (False, None) if the rule exists, or (True, None) if missing
+    (no container restart, just re-add the rule).
+    Refreshes the chain cache dynamically to handle Docker modifications.
+    """
+    # Refresh chain cache to handle dynamic Docker changes
+    self.search_current_chains()
+
+    docker_user_chain = self.nft_chain_names[_family]['filter']['docker_user']
+    if not docker_user_chain:
+      self.logger.logWarn(f'DOCKER-USER chain not found in {_family}, will be re-added')
+      return True, None
+
+    # Check for any jump rule to MAILCOW (not just by comment)
+    if self._check_jump_rule_exists(_family, docker_user_chain):
+      # Clean up any duplicates found
+      self._cleanup_duplicate_mailcow_rules(_family, docker_user_chain)
+      return False, None
+
+    self.logger.logWarn(f'MAILCOW jump rule not found in DOCKER-USER ({_family}), will be re-added')
+    return True, None
 
   def clearIPv4Table(self):
     self.clearTable("ip")
@@ -66,21 +143,16 @@ class NFTables:
       flush_chain = {'flush': {'chain': mailcow_chain}}
       json_command["nftables"].append(flush_chain)
 
-    # remove rule in forward chain
-    # remove rule in input chain
-    chains_family = [self.nft_chain_names[_family]['filter']['input'],
-                    self.nft_chain_names[_family]['filter']['forward'] ]
-
-    for chain_base in chains_family:
-      if not chain_base: continue
-
-      rules_handle = self.get_rules_handle(_family, "filter", chain_base)
+    # remove rule in DOCKER-USER chain
+    docker_user_chain = self.nft_chain_names[_family]['filter']['docker_user']
+    if docker_user_chain:
+      rules_handle = self.get_rules_handle(_family, "filter", docker_user_chain)
       if rules_handle is not None:
         for r_handle in rules_handle:
           is_empty_dict = False
           mailcow_rule = {'family':_family,
                           'table': 'filter',
-                          'chain': chain_base,
+                          'chain': docker_user_chain,
                           'handle': r_handle }
           delete_rules = {'delete': {'rule': mailcow_rule} }
           json_command["nftables"].append(delete_rules)
@@ -144,9 +216,7 @@ class NFTables:
     return {'nftables': [{ 'metainfo': { 'json_schema_version': 1} } ] }
 
   def search_current_chains(self):
-    nft_chain_priority = {'ip': {'filter': {'input': None, 'forward': None}, 'nat': {'postrouting': None} },
-                      'ip6': {'filter': {'input': None, 'forward': None}, 'nat': {'postrouting': None} } }
-
+    # Search for DOCKER-USER chain by name (it's a user-defined chain, no hook/priority)
     # Command: 'nft list chains'
     _list = {'list' : {'chains': 'null'} }
     command = self.get_base_dict()
@@ -159,22 +229,22 @@ class NFTables:
 
         _family = chain['family']
         _table = chain['table']
-        _hook = chain.get("hook")
-        _priority = chain.get("prio")
         _name = chain['name']
 
         if _family not in self.nft_chain_names: continue
         if _table not in self.nft_chain_names[_family]: continue
-        if _hook not in self.nft_chain_names[_family][_table]: continue
-        if _priority is None: continue
 
-        _saved_priority = nft_chain_priority[_family][_table][_hook]
-        if _saved_priority is None or _priority < _saved_priority:
-          # at this point, we know the chain has:
-          # hook and priority set
-          # and it has the lowest priority
-          nft_chain_priority[_family][_table][_hook] = _priority
-          self.nft_chain_names[_family][_table][_hook] = _name
+        # Look for DOCKER-USER chain by name
+        if _name == 'DOCKER-USER':
+          self.nft_chain_names[_family]['filter']['docker_user'] = _name
+        # Also track postrouting for SNAT rules
+        _hook = chain.get("hook")
+        _priority = chain.get("prio")
+        if _hook and _priority is not None:
+          if _hook in self.nft_chain_names[_family].get('nat', {}):
+            _saved = self.nft_chain_names[_family]['nat'].get(_hook)
+            if not _saved:
+              self.nft_chain_names[_family]['nat'][_hook] = _name
 
   def search_for_chain(self, kernel_ruleset: dict, chain_name: str):
     found = False
@@ -220,8 +290,18 @@ class NFTables:
     return _jump_rule
 
   def insert_mailcow_chains(self, _family: str):
-    nft_input_chain = self.nft_chain_names[_family]['filter']['input']
-    nft_forward_chain = self.nft_chain_names[_family]['filter']['forward']
+    # Refresh chain cache to handle dynamic Docker changes
+    self.search_current_chains()
+
+    # Ensure DOCKER-USER chain exists
+    docker_user_chain = self.nft_chain_names[_family]['filter']['docker_user']
+    if not docker_user_chain:
+      # Create DOCKER-USER chain if it doesn't exist
+      du_chain = self.get_chain_dict(_family, 'DOCKER-USER')
+      self.nft_exec_dict(du_chain)
+      docker_user_chain = 'DOCKER-USER'
+      self.nft_chain_names[_family]['filter']['docker_user'] = docker_user_chain
+
     # Command: 'nft list table <family> filter'
     _table_opts = {'family': _family, 'name': 'filter'}
     _list = {'list': {'table': _table_opts} }
@@ -229,32 +309,20 @@ class NFTables:
     command['nftables'].append(_list)
     kernel_ruleset = self.nft_exec_dict(command)
     if kernel_ruleset:
-      # chain
+      # Create MAILCOW chain if not exists
       if not self.search_for_chain(kernel_ruleset, self.chain_name):
         cadena = self.get_chain_dict(_family, self.chain_name)
         if self.nft_exec_dict(cadena):
           self.logger.logInfo(f"MAILCOW {_family} chain created successfully.")
 
-      input_jump_found, forward_jump_found = False, False
+      # Check if any jump rule to MAILCOW exists in DOCKER-USER (not just by comment)
+      jump_found = self._check_jump_rule_exists(_family, docker_user_chain)
 
-      for _object in kernel_ruleset["nftables"]:
-        if not _object.get("rule"):
-          continue
+      # Clean up duplicates before potentially adding a new rule
+      self._cleanup_duplicate_mailcow_rules(_family, docker_user_chain)
 
-        rule = _object["rule"]
-        if nft_input_chain and rule["chain"] == nft_input_chain:
-          if rule.get("comment") and rule["comment"] == "mailcow":
-            input_jump_found = True
-        if nft_forward_chain and rule["chain"] == nft_forward_chain:
-          if rule.get("comment") and rule["comment"] == "mailcow":
-            forward_jump_found = True
-
-      if not input_jump_found:
-        command = self.get_mailcow_jump_rule_dict(_family, nft_input_chain)
-        self.nft_exec_dict(command)
-
-      if not forward_jump_found:
-        command = self.get_mailcow_jump_rule_dict(_family, nft_forward_chain)
+      if not jump_found:
+        command = self.get_mailcow_jump_rule_dict(_family, docker_user_chain)
         self.nft_exec_dict(command)
 
   def delete_nat_rule(self, _family:str, _chain: str, _handle:str):

@@ -330,16 +330,21 @@ def autopurge():
         logdebug("Ban expired for %s" % net_str)
         unban(net_str)
 
-def mailcowChainOrder():
+def mailcowChainExistence():
   global lock
   global quit_now
   global exit_code
   while not quit_now:
     time.sleep(10)
     with lock:
-      quit_now, exit_code = tables.checkIPv4ChainOrder()
-      if quit_now: return
-      quit_now, exit_code = tables.checkIPv6ChainOrder()
+      # Check if MAILCOW jump rule exists in DOCKER-USER
+      # No longer restarts the container - just re-adds the rule if missing
+      rule_missing_v4, _ = tables.checkIPv4ChainExistence()
+      if rule_missing_v4:
+        tables.initChainIPv4()
+      rule_missing_v6, _ = tables.checkIPv6ChainExistence()
+      if rule_missing_v6:
+        tables.initChainIPv6()
 
 def calcNetBanTime(ban_counter):
   global f2boptions
@@ -529,7 +534,7 @@ if __name__ == '__main__':
   autopurge_thread.daemon = True
   autopurge_thread.start()
 
-  mailcowchainwatch_thread = Thread(target=mailcowChainOrder)
+  mailcowchainwatch_thread = Thread(target=mailcowChainExistence)
   mailcowchainwatch_thread.daemon = True
   mailcowchainwatch_thread.start()
 
